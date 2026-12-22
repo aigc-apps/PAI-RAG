@@ -1,16 +1,20 @@
+import asyncio
+import codecs
 import json
 import re
-import aiohttp
 import time
-import asyncio
-import tiktoken
 from functools import partial
-from typing import List, Union, Annotated
+from typing import Annotated, List, Union
+
+import aiohttp
+import tiktoken
 from llama_index.core.tools import FunctionTool
 from loguru import logger
+from pairag.file.utils.markdown_images import INLINE_IMAGE_PATTERN
 from utils.http_session import HttpSessionShared
 
 TRUNCATE_TOKEN_MAXLENGTH = 5000
+MAX_CLEANUP_CHARS = 200_000
 
 def truncate_to_tokens(text: str, max_tokens: int = TRUNCATE_TOKEN_MAXLENGTH) -> str:
     encoding = tiktoken.get_encoding("cl100k_base")
@@ -24,13 +28,25 @@ def truncate_to_tokens(text: str, max_tokens: int = TRUNCATE_TOKEN_MAXLENGTH) ->
     return encoding.decode(truncated_tokens) + " \n\n [truncated] The content is too long, has been truncated."
 
 def remove_images_and_links(text: str) -> str:
-    # 1. 移除 Markdown 图片: ![...](...)
-    text = re.sub(r'!\[.*?\]\(.*?\)', '', text)
-    # 2. 清理多余空行和空白
-    text = re.sub(r'\n\s*\n', '\n\n', text)
-    text = re.sub(r'\s+', ' ', text)
-    text = text.strip()
-    return text
+    text = INLINE_IMAGE_PATTERN.sub("", text[:MAX_CLEANUP_CHARS])
+    return re.sub(r"\s+", " ", text).strip()
+
+
+async def _read_page_text(response: aiohttp.ClientResponse) -> str:
+    """Bound the decoded response before cleanup and tokenization."""
+    decoder = codecs.getincrementaldecoder(response.charset or "utf-8")()
+    parts = []
+    remaining = MAX_CLEANUP_CHARS
+    async for chunk in response.content.iter_chunked(16384):
+        text = decoder.decode(chunk)
+        parts.append(text[:remaining])
+        remaining -= len(text)
+        if remaining <= 0:
+            break
+    else:
+        parts.append(decoder.decode(b"", final=True))
+    return "".join(parts)
+
 
 async def jina_readpage(url: str) -> str:
     """使用 Jina Reader 读取网页内容"""
@@ -41,16 +57,15 @@ async def jina_readpage(url: str) -> str:
         try:
             session = await HttpSessionShared.ensure_session()
             async with session.get(f"https://r.jina.ai/{url.strip()}", timeout=timeout) as response:
-                text = await response.text()
                 if response.status == 200:
-                    return remove_images_and_links(text)
+                    return remove_images_and_links(await _read_page_text(response))
                 else:
-                    logger.warning(f"Jina 返回非200状态码: {response.status} - {text}")
+                    logger.warning(f"Jina 返回非200状态码: {response.status}")
         except Exception as e:
             logger.warning(f"Jina 请求失败 (尝试 {attempt + 1}): {e}")
             if attempt == max_retries - 1:
                 return "[visit] Failed to read page."
-            time.sleep(0.5)
+            await asyncio.sleep(0.5)
     return "[visit] Failed to read page."
 
 async def readpage_and_truncate(url: str, goal: str) -> dict:

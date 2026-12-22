@@ -1,23 +1,21 @@
+import base64
 import re
+from io import BytesIO
+
 from bs4 import BeautifulSoup
-from markdownify import markdownify
 from loguru import logger
-from pairag.file.readers.base import BaseReader, FileItem, Document, List
+from markdownify import markdownify
+
+from pairag.file.readers.base import BaseReader, Document, FileItem, List
 from pairag.file.store.base import BaseFileStore
-from pairag.file.utils.image_utils import get_image_from_url
-from pairag.file.utils.markdown_tree_utils import PaiTable, convert_table_to_markdown
 from pairag.file.utils.image_caption_tool import ImageCaptionTool
-from pairag.file.utils.image_utils import to_markdown_image_text
+from pairag.file.utils.image_utils import get_image_from_url, to_markdown_image_text
+from pairag.file.utils.markdown_images import IMAGE_URL_PATTERN, INLINE_IMAGE_PATTERN
+from pairag.file.utils.markdown_tree_utils import PaiTable, convert_table_to_markdown
 from pairag.file.utils.text_utils import replace_consecutive_spaces
 
-MARKDOWN_IMAGE_PATTERN = re.compile(
-    r"!\[.*?\]\((https?://[^\s)]+\.(?:png|jpe?g|gif|bmp|svg|webp|tiff)(?:\?[^\s)]*)?)\)",
-    re.IGNORECASE,
-)
-
-# Base64 image pattern: matches data:image/[type];base64,[data]
 BASE64_IMAGE_PATTERN = re.compile(
-    r"!\[.*?\]\((data:image/(?:png|jpe?g|gif|bmp|svg|webp|tiff);base64,[^\s)]+)\)",
+    r"data:image/(png|jpe?g|gif|bmp|svg|webp|tiff);base64,(\S+)",
     re.IGNORECASE,
 )
 
@@ -155,114 +153,64 @@ class HtmlReader(BaseReader):
 
     def _replace_image_paths(self, content: str, save_name_template: str, tenant_id: str):
         saved_images = []
-        
-        # Process URL-based images
-        url_matches = list(MARKDOWN_IMAGE_PATTERN.finditer(content))
-        for match in url_matches:
-            full_match = match.group(0)
-            image_url = match.group(1)
-            should_remove_image = True
-            
-            if self.image_caption_tool:
-                image_file, image_name = get_image_from_url(image_url)
-                if image_name:
-                    save_image_name = save_name_template.format(image_name)
+        embedded_count = 0
+        embedded_index = 0
 
-                    try:
-                        self.file_store.write(file=image_file, file_name=image_name, file_path=save_image_name, tenant_id=tenant_id)
-                        image_file.seek(0)
-                        image_data = image_file.read()
-                        image_alt_text = self.image_caption_tool.extract_image(image_data)
-                        if image_alt_text:
-                            cleaned_alt = re.sub(r'\n', ' ', image_alt_text).replace('\r', '').strip()
-                            
-                            image_text = to_markdown_image_text(save_image_name, cleaned_alt)
-                            content = content.replace(
-                                full_match,
-                                image_text,
-                            )
-                            saved_images.append(save_image_name)
-                            logger.info(
-                                f"Successfully saved image {save_image_name} from URL: {image_url}"
-                            )
-                            should_remove_image = False
-                    except Exception as ex:
-                        logger.warning(f"Failed to save image from URL: {image_url}. {ex}.")
-
-            if should_remove_image:
-                content = content.replace(full_match, "")
-                logger.warning(f"Failed to save image from URL: {image_url}. Remove image from contents.")
-        
-        # Process base64 images
-        base64_matches = list(BASE64_IMAGE_PATTERN.finditer(content))
-        processed_count = 0
-        for idx, match in enumerate(base64_matches):
-            # Check image count limit
-            if processed_count >= MAX_BASE64_IMAGE_COUNT:
-                logger.warning(
-                    f"Reached max base64 image count ({MAX_BASE64_IMAGE_COUNT}), "
-                    f"skipping {len(base64_matches) - processed_count} remaining images"
-                )
-                break
-                
-            full_match = match.group(0)
-            base64_data = match.group(1)  # e.g., data:image/png;base64,iVBORw0KG...
-            
+        def replace_image(match: re.Match[str]) -> str:
+            nonlocal embedded_count, embedded_index
+            destination = match["destination"]
+            remote = IMAGE_URL_PATTERN.fullmatch(destination) is not None
             try:
-                # Extract image type and base64 data
-                header, base64_string = base64_data.split(',', 1)
-                image_type = header.split('/')[1].split(';')[0]  # e.g., 'png', 'jpeg'
-                
-                # Check size limit before decoding
-                estimated_size = len(base64_string) * 3 // 4  # Approximate decoded size
-                if estimated_size > MAX_BASE64_IMAGE_SIZE:
-                    logger.warning(
-                        f"Base64 image size ({estimated_size} bytes) exceeds limit "
-                        f"({MAX_BASE64_IMAGE_SIZE} bytes), skipping image {idx}"
-                    )
-                    content = content.replace(full_match, "")
-                    continue
-                
-                # Decode base64 to bytes
-                import base64 as b64
-                image_bytes = b64.b64decode(base64_string)
-                
-                # Generate filename
-                image_name = f"embedded_image_{idx}.{image_type}"
-                save_image_name = save_name_template.format(image_name)
-                
-                # Save to file store
-                from io import BytesIO
-                image_file = BytesIO(image_bytes)
-                self.file_store.write(file=image_file, file_name=image_name, file_path=save_image_name, tenant_id=tenant_id)
-                
-                # Extract caption if tool available
-                if self.image_caption_tool:
-                    image_alt_text = self.image_caption_tool.extract_image(image_bytes)
-                    if image_alt_text:
-                        cleaned_alt = re.sub(r'\n', ' ', image_alt_text).replace('\r', '').strip()
-                        image_text = to_markdown_image_text(save_image_name, cleaned_alt)
-                        content = content.replace(full_match, image_text)
-                        saved_images.append(save_image_name)
-                        logger.info(f"Successfully saved base64 image {save_image_name}")
-                    else:
-                        # No caption, just replace with saved image reference
-                        image_text = to_markdown_image_text(save_image_name, "")
-                        content = content.replace(full_match, image_text)
-                        saved_images.append(save_image_name)
+                if remote:
+                    if not self.image_caption_tool:
+                        return ""
+                    image_file, image_name = get_image_from_url(destination)
+                    if not image_name:
+                        return ""
                 else:
-                    # No caption tool, delete image from content
-                    content = content.replace(full_match, "")
-                    saved_images.append(save_image_name)
-                
-                processed_count += 1
-                    
-            except Exception as ex:
-                logger.warning(f"Failed to process base64 image: {ex}")
-                # Remove the base64 image from content to avoid bloating
-                content = content.replace(full_match, "")
+                    data = BASE64_IMAGE_PATTERN.fullmatch(destination)
+                    if not data or embedded_count >= MAX_BASE64_IMAGE_COUNT:
+                        return match[0]
 
-        return content, saved_images
+                    image_type, encoded = data.groups()
+                    image_name = f"embedded_image_{embedded_index}.{image_type}"
+                    embedded_index += 1
+                    if len(encoded) * 3 // 4 > MAX_BASE64_IMAGE_SIZE:
+                        logger.warning(f"Skipping oversized image {image_name}")
+                        return ""
+                    image_bytes = base64.b64decode(encoded)
+                    image_file = BytesIO(image_bytes)
+
+                save_name = save_name_template.format(image_name)
+                self.file_store.write(
+                    file=image_file,
+                    file_name=image_name,
+                    file_path=save_name,
+                    tenant_id=tenant_id,
+                )
+                alt = ""
+                if self.image_caption_tool:
+                    if remote:
+                        image_file.seek(0)
+                        image_bytes = image_file.read()
+                    alt = self.image_caption_tool.extract_image(image_bytes)
+                    if remote and not alt:
+                        return ""
+            except Exception as ex:
+                logger.warning(f"Failed to process image: {ex}")
+                return ""
+
+            if not remote:
+                embedded_count += 1
+            saved_images.append(save_name)
+            if not self.image_caption_tool:
+                return ""
+            cleaned_alt = (alt or "").replace("\n", " ").replace("\r", "").strip()
+            return to_markdown_image_text(save_name, cleaned_alt)
+
+        # Substitute only the current span, without rescanning the document or
+        # interpreting generated captions as images.
+        return INLINE_IMAGE_PATTERN.sub(replace_image, content), saved_images
 
     def read(self, file_item: FileItem) -> List[Document]:
         """Read an HTML file and return a single Markdown document."""

@@ -1,5 +1,8 @@
-from pairag.file.readers.markdown_reader import MARKDOWN_IMAGE_PATTERN, HTML_IMAGE_PATTERN
+from io import BytesIO
+from time import perf_counter
 
+from pairag.file.models.file_item import FileItem
+from pairag.file.readers.markdown_reader import MarkdownReader
 
 TEST_MARKDOWN_CONTENT = """
 # Title
@@ -37,25 +40,18 @@ TEST_HTML_CONTENT = """
 </html>
 """
 
-def test_markdown_regex():
-    image_matches = MARKDOWN_IMAGE_PATTERN.finditer(TEST_MARKDOWN_CONTENT)
-    for match in image_matches:
-        assert (
-            (match[0] == '![Image3](http://www.baidu.com/image3.png)' and match[1] == 'http://www.baidu.com/image3.png')
-            or
-            (match[0] == '![Image4](https://1.com/image4.png)' and match[1] == 'https://1.com/image4.png')
-        ), "Markdown url is not regonized correctly: {match[0]} - {match[1]}."
 
-
-
-def test_html_regex():
-    image_matches = HTML_IMAGE_PATTERN.finditer(TEST_MARKDOWN_CONTENT)
-    for match in image_matches:
-        assert (
-            (match[0] == '<img src="http://www.baidu.com/image3.png" alt="Image3">' and match[1] == 'http://www.baidu.com/image3.png')
-            or
-            (match[0] == '<img src="https://1.com/image4.png" alt="Image4">' and match[1] == 'https://1.com/image4.png')
-            or
-            (match[0] == '<img src="https://1.com/image5.png">' and match[1] == 'https://1.com/image5.png')
-        ), "Html url is not regonized correctly: {match[0]} - {match[1]}."
-
+def test_markdown_reader_preserves_local_images():
+    content = "![" * 32768 + "\n" + TEST_MARKDOWN_CONTENT + TEST_HTML_CONTENT
+    item = FileItem.from_file("test.md", BytesIO(content.encode()), "kb")
+    reader = MarkdownReader(file_store=None)
+    start = perf_counter()
+    (doc,) = reader.read(item)
+    assert perf_counter() - start < 2
+    assert doc.text.startswith("![" * 32768)
+    assert "![Image1](./image1.png)" in doc.text
+    assert "![Image2](www.baidu.com/image2.png)" in doc.text
+    assert '<img src="./image1.png" alt="Image1">' in doc.text
+    assert '<img src="www.baidu.com/image2.png" alt="Image2">' in doc.text
+    assert "http://" not in doc.text
+    assert "https://" not in doc.text
